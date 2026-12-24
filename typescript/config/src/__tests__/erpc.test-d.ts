@@ -52,6 +52,7 @@ const _realisticConfig = createConfig({
                 .preferTag("!tier:fallback", { minHealthy: 1, fallback: "tier:fallback" })
                 .sortByScore(PREFER_FASTEST)
                 .stickyPrimary({ hysteresis: 0.3, minSwitchInterval: "30s" })
+                .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
                 .probeExcluded({ sampleRate: 1.0, maxConcurrent: 4, timeout: "10s" }),
           },
         },
@@ -201,6 +202,7 @@ const _upstreamHelpers: SelectionPolicyEvalFunction = (upstreams) =>
     const _alias: boolean = u.is("region:us-east");
     const _p95Ms: number = u.metrics.latencyP(95);
     const _lagSec: number = u.metrics.blockHeadLagSeconds;
+    const _headMissing: boolean = u.metrics.blockHeadMissing;
     return u.metrics.errorRate < 0.5;
   }) as unknown as PolicyEvalUpstreamArray;
 

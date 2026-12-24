@@ -74,8 +74,6 @@ func TestCovValidation_Config(t *testing.T) {
 		{"proxyPool valid", func(c *Config) {
 			c.ProxyPools = []*ProxyPoolConfig{{ID: "p", Urls: []string{"http://proxy"}}}
 		}, ""},
-		{"indexer invalid", func(c *Config) { c.Indexer = &IndexerConfig{DedupWindowSize: -1} }, "indexer.dedupWindowSize must be >= 0"},
-		{"indexer zero uses default", func(c *Config) { c.Indexer = &IndexerConfig{} }, ""},
 	})
 }
 
@@ -105,6 +103,8 @@ func TestCovValidation_Server(t *testing.T) {
 		}, ""},
 		{"maxTimeout nil", func(s *ServerConfig) { s.MaxTimeout = nil }, "server.maxTimeout is required"},
 		{"maxTimeout zero", func(s *ServerConfig) { s.MaxTimeout = cvDur(0) }, "server.maxTimeout is required"},
+		{"negative maxRequestBodySize", func(s *ServerConfig) { v := int64(-1); s.MaxRequestBodySize = &v }, "server.maxRequestBodySize must be 0 (no limit) or greater, got -1"},
+		{"zero maxRequestBodySize means no limit", func(s *ServerConfig) { v := int64(0); s.MaxRequestBodySize = &v }, ""},
 		{"empty forwarder", func(s *ServerConfig) { s.TrustedIPForwarders = []string{"  "} }, "server.trustedForwarders contains empty entry"},
 		{"bad CIDR", func(s *ServerConfig) { s.TrustedIPForwarders = []string{"10.0.0.0/99"} }, "server.trustedForwarders entry '10.0.0.0/99' is not a valid CIDR"},
 		{"bad IP", func(s *ServerConfig) { s.TrustedIPForwarders = []string{"not-an-ip"} }, "server.trustedForwarders entry 'not-an-ip' is not a valid IP address"},
@@ -113,7 +113,6 @@ func TestCovValidation_Server(t *testing.T) {
 				PingInterval:                       cvDur(time.Second),
 				MaxSubscriptionsPerConnection:      1,
 				MaxConcurrentRequestsPerConnection: 1,
-				SubscriptionBufferSize:             1,
 				MaxConnectionsPerIP:                -1,
 			}
 		}, "maxConnections, maxConnectionsPerIP and maxSubscriptions must not be negative"},
@@ -127,6 +126,7 @@ func TestCovValidation_Metrics(t *testing.T) {
 	baseline := func() *MetricsConfig {
 		return &MetricsConfig{
 			Enabled:          util.BoolPtr(true),
+			ListenV4:         util.BoolPtr(true),
 			HostV4:           util.StringPtr("0.0.0.0"),
 			Port:             util.IntPtr(4001),
 			ErrorLabelMode:   ErrorLabelModeCompact,
@@ -137,8 +137,26 @@ func TestCovValidation_Metrics(t *testing.T) {
 		}
 	}
 	cvRunCases(t, baseline, (*MetricsConfig).Validate, []cvCase[MetricsConfig]{
+		{"enabled with both listeners false", func(m *MetricsConfig) {
+			m.ListenV4, m.ListenV6 = util.BoolPtr(false), util.BoolPtr(false)
+		}, "metrics.enabled is true but neither metrics.listenV4 nor metrics.listenV6 is true"},
+		{"enabled with neither listener set", func(m *MetricsConfig) {
+			m.ListenV4, m.ListenV6 = nil, nil
+		}, "metrics.enabled is true but neither metrics.listenV4 nor metrics.listenV6 is true"},
 		{"enabled without any host", func(m *MetricsConfig) { m.HostV4 = nil }, "metrics.hostV4 or metrics.hostV6 is required when metrics.enabled is true"},
-		{"enabled with only v6 host", func(m *MetricsConfig) { m.HostV4, m.HostV6 = nil, util.StringPtr("::") }, ""},
+		{"enabled with only v6 listener and host", func(m *MetricsConfig) {
+			m.ListenV4, m.ListenV6 = nil, util.BoolPtr(true)
+			m.HostV4, m.HostV6 = nil, util.StringPtr("::")
+		}, ""},
+		{"listenV4 true without hostV4", func(m *MetricsConfig) {
+			m.ListenV4, m.HostV4, m.HostV6 = util.BoolPtr(true), nil, util.StringPtr("::")
+		}, "metrics.listenV4 is true but metrics.hostV4 is not set"},
+		{"listenV6 true without hostV6", func(m *MetricsConfig) {
+			m.ListenV6, m.HostV6 = util.BoolPtr(true), nil
+		}, "metrics.listenV6 is true but metrics.hostV6 is not set"},
+		{"listenV6 true with hostV6", func(m *MetricsConfig) {
+			m.ListenV6, m.HostV6 = util.BoolPtr(true), util.StringPtr("::1")
+		}, ""},
 		{"enabled without port", func(m *MetricsConfig) { m.Port = nil }, "metrics.port is required when metrics.enabled is true"},
 		{"disabled needs no host or port", func(m *MetricsConfig) {
 			m.Enabled, m.HostV4, m.Port = util.BoolPtr(false), nil, nil

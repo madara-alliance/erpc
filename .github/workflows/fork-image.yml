@@ -5,6 +5,7 @@ on:
     branches: [main]
   push:
     branches: [main]
+    tags: ['v*-madara.*']
 
 permissions:
   contents: read
@@ -17,7 +18,6 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        if: github.event_name == 'pull_request'
         with:
           go-version: '1.26.10'
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -28,22 +28,23 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and publish fork main
+      - name: Build fork image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64
-          load: ${{ github.event_name == 'pull_request' }}
-          push: ${{ github.event_name == 'push' }}
-          tags: ghcr.io/madara-alliance/erpc:main-${{ github.sha }}
+          load: true
+          tags: ghcr.io/madara-alliance/erpc:${{ github.ref_type == 'tag' && github.ref_name || format('main-{0}', github.sha) }}
           build-args: |
-            VERSION=main
+            VERSION=${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
             COMMIT_SHA=${{ github.sha }}
       - name: Smoke test image
-        if: github.event_name == 'pull_request'
+        env:
+          IMAGE: ghcr.io/madara-alliance/erpc:${{ github.ref_type == 'tag' && github.ref_name || format('main-{0}', github.sha) }}
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
         run: |
-          image=ghcr.io/madara-alliance/erpc:main-${{ github.sha }}
-          docker run --rm --entrypoint /erpc-server "$image" --version
+          image="$IMAGE"
+          docker run --rm --entrypoint /erpc-server "$image" --version | grep -F -- "$VERSION"
           container=$(docker create "$image")
           docker cp "$container:/etc/ssl/certs/ca-certificates.crt" /tmp/image-ca.crt
           docker cp "$container:/erpc-server" /tmp/erpc-server
@@ -51,3 +52,8 @@ jobs:
           go version -m /tmp/erpc-server | grep 'go1.26.10'
           go run ./tools/ca-bundle-filter < /tmp/image-ca.crt > /tmp/checked-ca.crt 2> /tmp/ca-filter.log
           grep -Fx 'removed 0 distrusted roots' /tmp/ca-filter.log
+      - name: Publish verified image
+        if: github.event_name == 'push'
+        env:
+          IMAGE: ghcr.io/madara-alliance/erpc:${{ github.ref_type == 'tag' && github.ref_name || format('main-{0}', github.sha) }}
+        run: docker push "$IMAGE"

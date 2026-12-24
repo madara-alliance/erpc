@@ -81,10 +81,11 @@ func httpPathsStart(t *testing.T, cfg *common.Config) (*HttpServer, string) {
 	})
 	require.NoError(t, err)
 	instance, err := NewERPC(ctx, &logger, ssr, nil, nil, cfg)
+	stopERPCAtEnd(t, instance, ctx)
 	require.NoError(t, err)
 	instance.Bootstrap(ctx)
 
-	srv, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, cfg.Indexer, instance)
+	srv, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, instance)
 	require.NoError(t, err)
 	ts := httptest.NewServer(srv.serverV4.Handler)
 	t.Cleanup(func() {
@@ -144,7 +145,7 @@ const httpPathsBalanceBody = `{"jsonrpc":"2.0","id":7,"method":"eth_getBalance",
 
 func TestHttpPaths_MainServerRouting(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	httpPathsMockBalance()
 
@@ -238,6 +239,49 @@ func TestHttpPaths_MainServerRouting(t *testing.T) {
 		assert.Equal(t, int(common.JsonRpcErrorUnsupportedException), code)
 		assert.Equal(t, "method not supported: eth_signTypedData", msg)
 		assert.Contains(t, body, `"id":3`)
+	})
+
+	// A numeric id eRPC cannot hold exactly as a 64-bit integer is an Invalid
+	// Request (-32600, HTTP 400), not a parse error: the body is well-formed
+	// JSON. Previously these ids were silently cast (1.5 -> 1, 1e19 -> MinInt64)
+	// and the request forwarded under a different id (#869).
+	t.Run("UnrepresentableNumericIdIsInvalidRequest", func(t *testing.T) {
+		for _, id := range []string{"1.5", "1e19", "-9.3e18", "18446744073709551616", "-9223372036854775809"} {
+			body := `{"jsonrpc":"2.0","id":` + id + `,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`
+			status, _, resp := post("/test_project/evm/123", body, nil)
+			assert.Equal(t, http.StatusBadRequest, status, id)
+			code, msg := httpPathsErrCode(t, resp)
+			assert.Equal(t, int(common.JsonRpcErrorClientSideException), code, id)
+			assert.Contains(t, msg, "cannot be represented as a 64-bit integer", id)
+			assert.NotContains(t, resp, `"result"`, id)
+		}
+		// Exact 64-bit integer ids, including those above 2^53 and u64 ids
+		// above MaxInt64, still pass through.
+		for _, id := range []string{"9007199254740993", "9223372036854775807", "-9223372036854775808", "9223372036854775808"} {
+			body := `{"jsonrpc":"2.0","id":` + id + `,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`
+			status, _, resp := post("/test_project/evm/123", body, nil)
+			assert.Equal(t, http.StatusOK, status, id)
+			assert.Contains(t, resp, `"id":`+id+`,`, id)
+			assert.Contains(t, resp, `"result":"0x2a"`, id)
+		}
+		// In a mixed batch, an unrepresentable id fails only that item with
+		// -32600 and id:null while the valid sibling still succeeds.
+		mixedBatch := `[{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]},{"jsonrpc":"2.0","id":1.5,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}]`
+		status, _, resp := post("/test_project/evm/123", mixedBatch, nil)
+		assert.Equal(t, http.StatusOK, status)
+		var batchOut []map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp), &batchOut), resp)
+		require.Len(t, batchOut, 2)
+		assert.Equal(t, float64(1), batchOut[0]["id"])
+		assert.Equal(t, "0x2a", batchOut[0]["result"])
+		assert.Nil(t, batchOut[0]["error"])
+		idVal, hasID := batchOut[1]["id"]
+		assert.True(t, hasID, "error item must carry an id field: %s", resp)
+		assert.Nil(t, idVal, "error item must carry id:null: %s", resp)
+		assert.Nil(t, batchOut[1]["result"])
+		errObj, ok := batchOut[1]["error"].(map[string]any)
+		require.True(t, ok, "item 1 must carry an error object: %s", resp)
+		assert.Equal(t, float64(common.JsonRpcErrorClientSideException), errObj["code"])
 	})
 
 	t.Run("ForwardHeadersReachUpstream", func(t *testing.T) {
@@ -352,7 +396,7 @@ func TestHttpPaths_MainServerRouting(t *testing.T) {
 
 func TestHttpPaths_AuxServerOptions(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	httpPathsMockBalance()
 
@@ -369,7 +413,6 @@ func TestHttpPaths_AuxServerOptions(t *testing.T) {
 				"X-Paths-Empty":  "${HTTP_PATHS_SURELY_UNSET_ENV}",
 			},
 		},
-		Indexer:  &common.IndexerConfig{DedupWindowSize: 16},
 		Projects: []*common.ProjectConfig{httpPathsProject("test_project")},
 	}
 	srv, base := httpPathsStart(t, cfg)
@@ -429,7 +472,7 @@ func TestHttpPaths_NewHttpServerHealthAuthError(t *testing.T) {
 	require.NoError(t, cfg.SetDefaults())
 	_, err := NewHttpServer(ctx, &logger, cfg,
 		&common.HealthCheckConfig{Auth: &common.AuthConfig{Strategies: []*common.AuthStrategyConfig{{Type: "bogus"}}}},
-		nil, nil, &ERPC{})
+		nil, &ERPC{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to create healthcheck auth registry")
 }
@@ -669,6 +712,16 @@ func TestHttpPaths_CostHeaders(t *testing.T) {
 	h = on.costHeaders(ctx, []interface{}{httpPathsResponse(t, r1, "0x1"), httpPathsResponse(t, rOther, "0x2")})
 	assert.Empty(t, h.Get("X-ERPC-Network-Id"), "disagreeing networks are not reported")
 	assert.Empty(t, h.Get("X-ERPC-Network-Alias"))
+
+	// Finality is derived the way eRPC's metrics derive it: a block tag reads
+	// realtime data; a call with no block reads unknown; the two do not agree.
+	rLatest := httpPathsRequest(t, `{"jsonrpc":"2.0","id":4,"method":"eth_getBlockByNumber","params":["latest",false]}`, nwA)
+	h = on.costHeaders(ctx, []interface{}{httpPathsResponse(t, rLatest, map[string]interface{}{"number": "0x10"})})
+	assert.Equal(t, "realtime", h.Get("X-ERPC-Finality"))
+	h = on.costHeaders(ctx, []interface{}{httpPathsResponse(t, r1, "0x1"), reverted})
+	assert.Equal(t, "unknown", h.Get("X-ERPC-Finality"))
+	h = on.costHeaders(ctx, []interface{}{httpPathsResponse(t, rLatest, map[string]interface{}{"number": "0x10"}), reverted})
+	assert.Empty(t, h.Get("X-ERPC-Finality"))
 
 	assert.Nil(t, on.costHeaders(ctx, nil))
 	off := &HttpServer{serverCfg: &common.ServerConfig{}}
@@ -996,49 +1049,4 @@ func TestHttpPaths_StartAndShutdownErrors(t *testing.T) {
 		require.NoError(t, s.Shutdown(&logger))
 		assert.True(t, s.draining.Load())
 	})
-}
-
-func TestHttpPaths_PrewarmSettlesHttpOnlyNetworks(t *testing.T) {
-	util.ResetGock()
-	defer util.ResetGock()
-	util.SetupMocksForEvmStatePoller()
-
-	cfg := &common.Config{
-		Server:   &common.ServerConfig{WebSocket: &common.WebSocketServerConfig{Enabled: util.BoolPtr(true)}},
-		Projects: []*common.ProjectConfig{httpPathsProject("test_project")},
-	}
-	srv, _ := httpPathsStart(t, cfg)
-	prj, err := srv.erpc.GetProject("test_project")
-	require.NoError(t, err)
-	_, err = prj.GetNetwork(context.Background(), "evm:123")
-	require.NoError(t, err)
-
-	old := prewarmInterval
-	prewarmInterval = 10 * time.Millisecond
-	defer func() { prewarmInterval = old }()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		srv.PrewarmUpstreamSubscriptions(ctx)
-		close(done)
-	}()
-	time.AfterFunc(100*time.Millisecond, cancel)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("prewarm did not stop on context cancel")
-	}
-	_, bootstrapped := srv.subscriptionManager.networks.Load("test_project/evm:123")
-	assert.False(t, bootstrapped, "an HTTP-only network is never bootstrapped for subscriptions")
-
-	// Disabled WebSocket: returns immediately even with a live context.
-	off := &HttpServer{serverCfg: &common.ServerConfig{}, erpc: srv.erpc, subscriptionManager: srv.subscriptionManager}
-	finished := make(chan struct{})
-	go func() { off.PrewarmUpstreamSubscriptions(context.Background()); close(finished) }()
-	select {
-	case <-finished:
-	case <-time.After(2 * time.Second):
-		t.Fatal("prewarm with WebSocket disabled must return immediately")
-	}
 }

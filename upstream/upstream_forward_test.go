@@ -3,7 +3,10 @@ package upstream
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,14 +158,17 @@ func TestUpstreamForward_SuccessRecordsAttemptAndLastValidResponse(t *testing.T)
 func TestUpstreamForward_ResponseShapesClassifyOutcome(t *testing.T) {
 	cases := []struct {
 		name          string
+		method        string
 		resp          func(req *common.NormalizedRequest) *common.NormalizedResponse
 		wantOutcome   common.UpstreamAttemptOutcome
 		wantLastValid bool
 	}{
-		{"empty hex result", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `"0x"`) }, common.UpstreamOutcomeEmpty, true},
-		{"null result", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `null`) }, common.UpstreamOutcomeEmpty, true},
+		{"empty hex result on scalar method is success", "eth_call", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `"0x"`) }, common.UpstreamOutcomeSuccess, true},
+		{"scalar placeholder on strict array method is empty", "eth_getLogs", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `"0x"`) }, common.UpstreamOutcomeEmpty, true},
+		{"empty array on collection is empty", "eth_getLogs", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `[]`) }, common.UpstreamOutcomeEmpty, true},
+		{"null result", "eth_getLogs", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `null`) }, common.UpstreamOutcomeEmpty, true},
 		// An error body has no result: it reads as empty, and is never kept as the last valid response.
-		{"json-rpc error body", stubRpcError, common.UpstreamOutcomeEmpty, false},
+		{"json-rpc error body", "eth_getLogs", stubRpcError, common.UpstreamOutcomeEmpty, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -171,7 +177,7 @@ func TestUpstreamForward_ResponseShapesClassifyOutcome(t *testing.T) {
 				return tc.resp(req), nil
 			})
 			u := env.mustUpstream(t, &common.UpstreamConfig{Id: "fwd-shape"}, sc)
-			req := fwdReq("eth_getLogs")
+			req := fwdReq(tc.method)
 			resp, err := u.Forward(env.ctx, req, false, false)
 			require.NoError(t, err)
 			require.NotNil(t, resp)
@@ -553,6 +559,212 @@ func TestUpstreamForward_CircuitBreakerOpensAndBlocks(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+// A node that accepts requests and never answers is the breaker's main case:
+// its own timeout opens the circuit, while a caller walking away or bringing
+// an already-short deadline does not.
+func TestUpstreamForward_CircuitBreakerOpensOnHungUpstream(t *testing.T) {
+	env := newFwdEnv(t, nil)
+	sc := newStubClient(func(context.Context, *common.NormalizedRequest, int32) (*common.NormalizedResponse, error) {
+		return nil, common.NewErrEndpointRequestCanceled(context.Canceled)
+	})
+	u := env.mustUpstream(t, &common.UpstreamConfig{
+		Id:       "cb-hung",
+		Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+	}, sc)
+
+	_, err := u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	assert.Equal(t, failsafe.StateClosed, u.CircuitBreakerState(), "a caller-side cancellation never moves the breaker")
+
+	sc.fn = func(context.Context, *common.NormalizedRequest, int32) (*common.NormalizedResponse, error) {
+		return nil, common.NewErrEndpointRequestTimeout(time.Second, context.DeadlineExceeded)
+	}
+	_, err = u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	assert.Equal(t, failsafe.StateOpen, u.CircuitBreakerState(), "an endpoint timeout is a breaker failure")
+	assert.True(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+
+	_, err = u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeCircuitBreakerOpen), "%v", err)
+	assert.Equal(t, int32(2), sc.calls.Load(), "an open breaker never dials")
+
+	t.Run("caller deadline expiry does not open breaker", func(t *testing.T) {
+		env := newFwdEnv(t, nil)
+		sc := newStubClient(func(ctx context.Context, _ *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+			<-ctx.Done()
+			return nil, common.NewErrEndpointRequestTimeout(time.Millisecond, context.Cause(ctx))
+		})
+		u := env.mustUpstream(t, &common.UpstreamConfig{
+			Id:       "cb-caller-deadline",
+			Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+		}, sc)
+
+		callerCtx, cancel := context.WithDeadline(env.ctx, time.Now().Add(5*time.Millisecond))
+		defer cancel()
+
+		_, err := u.Forward(callerCtx, fwdReq("eth_call"), false, false)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointRequestTimeout), "%v", err)
+		assert.Equal(t, failsafe.StateClosed, u.CircuitBreakerState(), "a caller-expired deadline must not poison a healthy upstream's breaker")
+		assert.False(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+	})
+
+	t.Run("upstream failsafe timeout opens breaker", func(t *testing.T) {
+		env := newFwdEnv(t, nil)
+		sc := newStubClient(func(ctx context.Context, _ *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+			<-ctx.Done()
+			return nil, common.NewErrEndpointRequestTimeout(10*time.Millisecond, context.Cause(ctx))
+		})
+		u := env.mustUpstream(t, &common.UpstreamConfig{
+			Id: "cb-own-timeout",
+			Failsafe: []*common.FailsafeConfig{{
+				Timeout:        &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(10 * time.Millisecond)},
+				CircuitBreaker: breakerCfg(),
+			}},
+		}, sc)
+
+		_, err := u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded), "%v", err)
+		assert.Equal(t, failsafe.StateOpen, u.CircuitBreakerState(), "an upstream failsafe timeout opens the breaker")
+		assert.True(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+	})
+
+	t.Run("outer network timeout does not open breaker", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			upstreamTimeout *common.TimeoutPolicyConfig
+		}{
+			{
+				name:            "without upstream timeout",
+				upstreamTimeout: nil,
+			},
+			{
+				name:            "with longer upstream timeout",
+				upstreamTimeout: &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(5 * time.Second)},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newFwdEnv(t, nil)
+				sc := newStubClient(func(ctx context.Context, _ *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+					<-ctx.Done()
+					return nil, common.NewErrEndpointRequestTimeout(15*time.Millisecond, context.Cause(ctx))
+				})
+				u := env.mustUpstream(t, &common.UpstreamConfig{
+					Id: "cb-outer-net-timeout",
+					Failsafe: []*common.FailsafeConfig{{
+						Timeout:        tc.upstreamTimeout,
+						CircuitBreaker: breakerCfg(),
+					}},
+				}, sc)
+
+				netCtx, cancel := context.WithTimeoutCause(env.ctx, 15*time.Millisecond, common.ErrDynamicTimeoutExceeded)
+				defer cancel()
+
+				_, err := u.Forward(netCtx, fwdReq("eth_call"), false, false)
+				require.Error(t, err)
+				assert.Equal(t, failsafe.StateClosed, u.CircuitBreakerState(),
+					"outer network timeout (ErrDynamicTimeoutExceeded) must not open upstream breaker")
+				assert.False(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+			})
+		}
+	})
+
+	t.Run("shared HTTP batch mixed deadlines do not open breaker while hung batch does", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-release
+		}))
+		t.Cleanup(func() {
+			close(release)
+			srv.Close()
+		})
+
+		env := newFwdEnv(t, nil)
+		batchCfg := &common.JsonRpcUpstreamConfig{
+			SupportsBatch: util.BoolPtr(true),
+			BatchMaxSize:  2,
+			BatchMaxWait:  common.Duration(time.Second),
+		}
+
+		// Mixed-deadline batch: 1 short caller deadline + 1 healthy bystander.
+		// Neither request should trip the upstream circuit breaker.
+		uMixed, err := env.newUpstream(t, &common.UpstreamConfig{
+			Id:       "cb-batch-mixed",
+			Endpoint: srv.URL,
+			JsonRpc:  batchCfg,
+			Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+		})
+		require.NoError(t, err)
+
+		shortCtx, shortCancel := context.WithTimeout(env.ctx, 40*time.Millisecond)
+		defer shortCancel()
+		longCtx, longCancel := context.WithTimeout(env.ctx, 5*time.Second)
+		defer longCancel()
+
+		req1 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[]}`))
+		req2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_call","params":[]}`))
+
+		var wg sync.WaitGroup
+		var err1, err2 error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err1 = uMixed.Forward(shortCtx, req1, false, false)
+		}()
+		go func() {
+			defer wg.Done()
+			_, err2 = uMixed.Forward(longCtx, req2, false, false)
+		}()
+		wg.Wait()
+
+		require.Error(t, err1)
+		assert.True(t, common.HasErrorCode(err1, common.ErrCodeEndpointRequestTimeout), "got %v", err1)
+		require.Error(t, err2)
+		assert.True(t, common.HasErrorCode(err2, common.ErrCodeEndpointRequestTimeout), "got %v", err2)
+		assert.True(t, errors.Is(err2, common.ErrSharedBatchDeadlineExceeded),
+			"bystander error must wrap ErrSharedBatchDeadlineExceeded: %v", err2)
+		assert.Equal(t, failsafe.StateClosed, uMixed.CircuitBreakerState(),
+			"shared HTTP batch earliest-deadline bystander must not poison upstream breaker")
+		assert.False(t, uMixed.IsDown("eth_call", common.DataFinalityStateUnknown))
+
+		// Genuine hung batched upstream where upstream failsafe timeout fires
+		// must still open the breaker.
+		uHung, err := env.newUpstream(t, &common.UpstreamConfig{
+			Id:       "cb-batch-hung",
+			Endpoint: srv.URL,
+			JsonRpc:  batchCfg,
+			Failsafe: []*common.FailsafeConfig{{
+				Timeout:        &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(30 * time.Millisecond)},
+				CircuitBreaker: breakerCfg(),
+			}},
+		})
+		require.NoError(t, err)
+
+		req3 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_call","params":[]}`))
+		req4 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":4,"method":"eth_call","params":[]}`))
+
+		var err3, err4 error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err3 = uHung.Forward(env.ctx, req3, false, false)
+		}()
+		go func() {
+			defer wg.Done()
+			_, err4 = uHung.Forward(env.ctx, req4, false, false)
+		}()
+		wg.Wait()
+
+		require.Error(t, err3)
+		require.Error(t, err4)
+		assert.Equal(t, failsafe.StateOpen, uHung.CircuitBreakerState(),
+			"hung batched upstream hitting its own timeout must open breaker")
+		assert.True(t, uHung.IsDown("eth_call", common.DataFinalityStateUnknown))
+	})
+}
+
 func TestUpstreamForward_HedgeWinsOverSlowPrimary(t *testing.T) {
 	env := newFwdEnv(t, nil)
 	sc := newStubClient(func(ctx context.Context, req *common.NormalizedRequest, call int32) (*common.NormalizedResponse, error) {
@@ -654,4 +866,225 @@ func TestUpstreamForward_AutoTunerShrinksBudgetUnderRemoteThrottling(t *testing.
 			assert.Equal(t, tc.wantMax, rule.MaxCount)
 		})
 	}
+}
+
+func (*syncingPoller) HeadBackingOff() bool       { return false }
+func (*syncingPoller) CallGasCap() (uint64, bool) { return 0, false }
+
+func TestUpstreamExecutor_PermanentMissingData_NoRetryAndNoBreakerFailure(t *testing.T) {
+	md := common.NewErrEndpointMissingData(
+		common.NewErrJsonRpcExceptionInternal(12, 12, "requested epoch was a null round (6568208)", nil, nil),
+		nil,
+	)
+	md.(*common.ErrEndpointMissingData).WithPermanentMissingData(true)
+
+	exec := &upstreamExecutor{
+		cfg: &common.UpstreamFailsafeConfig{
+			Retry: &common.RetryPolicyConfig{MaxAttempts: 3},
+		},
+	}
+	req := fwdReq("eth_getBlockByNumber")
+	req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+
+	assert.False(t, exec.shouldRetry(req, nil, md, 0),
+		"permanent missing-data verdict must not retry against the same upstream even when RetryEmpty=true")
+	assert.Equal(t, failsafe.OutcomeIgnore, upstreamBreakerOutcome(context.Background(), nil, md),
+		"permanent missing-data verdict must not count as a circuit-breaker failure")
+
+	// Transient missing data with RetryEmpty=true still retries.
+	transient := common.NewErrEndpointMissingData(errors.New("block not found"), nil)
+	assert.True(t, exec.shouldRetry(req, nil, transient, 0),
+		"transient missing data with RetryEmpty=true must still retry")
+}
+
+func TestUpstreamForward_AttemptMetricExcludesCacheActivity(t *testing.T) {
+	env := newFwdEnv(t, nil)
+	sc := newStubClient(func(_ context.Context, req *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+		return stubResult(req, `"0x1"`), nil
+	})
+	u := env.mustUpstream(t, &common.UpstreamConfig{Id: "fwd-cache-iso"}, sc)
+
+	req := fwdReq("eth_call")
+	st := req.ExecState()
+	st.CacheAttempts.Store(2)
+	st.CacheRetries.Store(1)
+	st.CacheHedges.Store(1)
+
+	m1 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+		u.ProjectId, u.VendorName(), u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		"1", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+	m3 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+		u.ProjectId, u.VendorName(), u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		"3", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+	selPrimary := telemetry.MetricUpstreamSelectionTotal.WithLabelValues(
+		u.ProjectId, u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		string(common.SelectionReasonPrimary), common.DataFinalityStateUnknown.String())
+	selRetry := telemetry.MetricUpstreamSelectionTotal.WithLabelValues(
+		u.ProjectId, u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		string(common.SelectionReasonRetry), common.DataFinalityStateUnknown.String())
+	outClean := telemetry.MetricUpstreamAttemptOutcomeTotal.WithLabelValues(
+		u.ProjectId, u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		string(common.UpstreamOutcomeSuccess), "false", "false", common.DataFinalityStateUnknown.String())
+
+	m1Before := testutil.ToFloat64(m1)
+	m3Before := testutil.ToFloat64(m3)
+	selPrimaryBefore := testutil.ToFloat64(selPrimary)
+	selRetryBefore := testutil.ToFloat64(selRetry)
+	outCleanBefore := testutil.ToFloat64(outClean)
+
+	resp, err := u.Forward(env.ctx, req, false, false)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	assert.Equal(t, m1Before+1, testutil.ToFloat64(m1), "first upstream attempt must emit attempt=1")
+	assert.Equal(t, m3Before, testutil.ToFloat64(m3), "cache attempts must not inflate attempt label")
+	assert.Equal(t, selPrimaryBefore+1, testutil.ToFloat64(selPrimary))
+	assert.Equal(t, selRetryBefore, testutil.ToFloat64(selRetry), "cache retries must not mark upstream selection as retry")
+	assert.Equal(t, outCleanBefore+1, testutil.ToFloat64(outClean))
+
+	snap := st.Snapshot()
+	assert.Equal(t, 1, snap.UpstreamAttempts)
+	assert.Equal(t, 2, snap.CacheAttempts)
+	assert.Equal(t, 3, snap.Attempts, "ExecState total Attempts stays UpstreamAttempts + CacheAttempts")
+
+	attLog := st.UpstreamAttemptLog()
+	require.Len(t, attLog, 1)
+	assert.Equal(t, 1, attLog[0].AttemptIdx)
+	assert.False(t, attLog[0].IsRetry)
+	assert.Equal(t, common.SelectionReasonPrimary, attLog[0].Reason)
+}
+
+func TestUpstreamForward_RetryPolicyAttemptLabelsExcludeCache(t *testing.T) {
+	serverErr := func() error { return common.NewErrEndpointServerSideException(errors.New("503"), nil, 503) }
+	retry := []*common.FailsafeConfig{{Retry: &common.RetryPolicyConfig{MaxAttempts: 3}}}
+
+	env := newFwdEnv(t, nil)
+	sc := newStubClient(func(_ context.Context, req *common.NormalizedRequest, call int32) (*common.NormalizedResponse, error) {
+		if call < 3 {
+			return nil, serverErr()
+		}
+		return stubResult(req, `"0x1"`), nil
+	})
+	u := env.mustUpstream(t, &common.UpstreamConfig{Id: "rt-cache-iso", Failsafe: retry}, sc)
+
+	req := fwdReq("eth_call")
+	req.ExecState().CacheAttempts.Store(2)
+
+	before := make(map[string]float64, 5)
+	for _, att := range []string{"1", "2", "3", "4", "5"} {
+		c := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+			u.ProjectId, u.VendorName(), u.NetworkLabel(), "rt-cache-iso", "eth_call",
+			att, req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+		before[att] = testutil.ToFloat64(c)
+	}
+
+	resp, err := u.Forward(env.ctx, req, false, false)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	for _, att := range []string{"1", "2", "3"} {
+		c := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+			u.ProjectId, u.VendorName(), u.NetworkLabel(), "rt-cache-iso", "eth_call",
+			att, req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+		assert.Equal(t, before[att]+1, testutil.ToFloat64(c), "upstream attempt %s must increment once", att)
+	}
+	for _, att := range []string{"4", "5"} {
+		c := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+			u.ProjectId, u.VendorName(), u.NetworkLabel(), "rt-cache-iso", "eth_call",
+			att, req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+		assert.Equal(t, before[att], testutil.ToFloat64(c), "cache attempts must not shift retries to attempt %s", att)
+	}
+
+	attLog := req.ExecState().UpstreamAttemptLog()
+	require.Len(t, attLog, 3)
+	assert.Equal(t, 1, attLog[0].AttemptIdx)
+	assert.Equal(t, 2, attLog[1].AttemptIdx)
+	assert.Equal(t, 3, attLog[2].AttemptIdx)
+}
+
+func TestUpstreamForward_PolicyBypassCountsUpstreamAttempts(t *testing.T) {
+	policies := []struct {
+		name   string
+		policy common.UpstreamPolicies
+	}{
+		{"timeout-only", common.UpstreamPoliciesTimeoutOnly},
+		{"head-ask", common.UpstreamPoliciesHeadAsk},
+		{"tracker", common.UpstreamPoliciesTracker},
+		{"tracker-fill", common.UpstreamPoliciesTrackerFill},
+	}
+	for _, tc := range policies {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newFwdEnv(t, nil)
+			sc := newStubClient(func(_ context.Context, req *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+				return stubResult(req, `"0x1"`), nil
+			})
+			upsId := "bypass-" + tc.name
+			u := env.mustUpstream(t, &common.UpstreamConfig{Id: upsId}, sc)
+
+			req := fwdReq("eth_blockNumber")
+			req.SetDirectives(&common.RequestDirectives{UpstreamPolicies: tc.policy})
+			req.ExecState().CacheAttempts.Store(1)
+
+			m0 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+				u.ProjectId, u.VendorName(), u.NetworkLabel(), upsId, "eth_blockNumber",
+				"0", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+			m1 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+				u.ProjectId, u.VendorName(), u.NetworkLabel(), upsId, "eth_blockNumber",
+				"1", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+			m2 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+				u.ProjectId, u.VendorName(), u.NetworkLabel(), upsId, "eth_blockNumber",
+				"2", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+
+			m0Before, m1Before, m2Before := testutil.ToFloat64(m0), testutil.ToFloat64(m1), testutil.ToFloat64(m2)
+
+			_, err := u.Forward(env.ctx, req, false, false)
+			require.NoError(t, err)
+			assert.Equal(t, m0Before, testutil.ToFloat64(m0), "must not emit attempt=0")
+			assert.Equal(t, m1Before+1, testutil.ToFloat64(m1), "first upstream send must emit attempt=1")
+			assert.Equal(t, m2Before, testutil.ToFloat64(m2), "cache attempt must not shift first send to attempt=2")
+
+			// A second upstream send on the same request (e.g. tracker sweep) emits attempt=2.
+			_, err = u.Forward(env.ctx, req, false, false)
+			require.NoError(t, err)
+			assert.Equal(t, m2Before+1, testutil.ToFloat64(m2), "second upstream send must emit attempt=2")
+			assert.Equal(t, 2, req.ExecState().Snapshot().UpstreamAttempts)
+		})
+	}
+}
+
+func TestUpstreamForward_OpenBreakerDoesNotConsumeUpstreamAttempt(t *testing.T) {
+	env := newFwdEnv(t, nil)
+	scFail := newStubClient(func(context.Context, *common.NormalizedRequest, int32) (*common.NormalizedResponse, error) {
+		return nil, common.NewErrEndpointServerSideException(errors.New("500"), nil, 500)
+	})
+	scOk := newStubClient(func(_ context.Context, req *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+		return stubResult(req, `"0x1"`), nil
+	})
+	u1 := env.mustUpstream(t, &common.UpstreamConfig{
+		Id:       "cb-open-u1",
+		Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+	}, scFail)
+	u2 := env.mustUpstream(t, &common.UpstreamConfig{Id: "cb-open-u2"}, scOk)
+
+	// Trip u1's circuit breaker.
+	_, err := u1.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	require.Equal(t, failsafe.StateOpen, u1.CircuitBreakerState())
+
+	req := fwdReq("eth_call")
+	m1 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+		u2.ProjectId, u2.VendorName(), u2.NetworkLabel(), "cb-open-u2", "eth_call",
+		"1", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+	m1Before := testutil.ToFloat64(m1)
+
+	_, err = u1.Forward(env.ctx, req, false, false)
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeCircuitBreakerOpen))
+	assert.Equal(t, 0, req.ExecState().Snapshot().UpstreamAttempts, "open breaker never dialed and must not consume an upstream attempt")
+
+	resp, err := u2.Forward(env.ctx, req, false, false)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, m1Before+1, testutil.ToFloat64(m1), "first upstream actually dialed must emit attempt=1")
+	assert.Equal(t, 1, req.ExecState().Snapshot().UpstreamAttempts)
 }

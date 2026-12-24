@@ -8,8 +8,6 @@
 #     - ts-prod -> Install prod dependencies only
 #     - final -> Final stage where we copy the Go binary and the TS files
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS runtime-base
-
 # Build stage for Go
 FROM golang:1.26.10-alpine@sha256:27f2d3b83cfc5803c8078f8e730af0f7c431bf067afaec8f60a36fb763187cba AS go-builder
 
@@ -21,8 +19,6 @@ RUN go mod download
 
 # Copy the source code
 COPY . .
-COPY --from=runtime-base /etc/ssl/certs/ca-certificates.crt /build/ca-certificates.crt
-RUN go run ./tools/ca-bundle-filter < /build/ca-certificates.crt > /build/ca-certificates-filtered.crt
 
 # Set build arguments
 ARG VERSION
@@ -39,6 +35,9 @@ RUN go build -v -ldflags="$LDFLAGS" -a -installsuffix cgo -o erpc-server ./cmd/e
 
 # Global typescript related image
 FROM node:24.22.1-alpine@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53 AS ts-core
+# Pin to package.json `packageManager`: an unpinned install pulls the newest
+# pnpm, which re-execs itself to the pinned version and fails on alpine with
+# ERR_PNPM_PNPM_ENGINE_NO_NATIVE_BINARY (main release builds, 2026-09-29/30).
 RUN npm install -g pnpm@10.28.2
 
 # Stage where we will install dev dependencies + compile sdk
@@ -69,14 +68,25 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store cd /temp/prod && pnpm install 
 FROM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS symlink
 RUN mkdir -p /root && ln -s /erpc-server /root/erpc-server
 
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS certificates
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20250419~deb12u2 && \
+    rm -rf /var/lib/apt/lists/*
+
+FROM go-builder AS filtered-certificates
+COPY --from=certificates /etc/ssl/certs/ca-certificates.crt /build/ca-certificates.crt
+RUN go run ./tools/ca-bundle-filter < /build/ca-certificates.crt > /build/ca-certificates-filtered.crt
+
 # Final stage
-FROM runtime-base AS final
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:f5b485ea962d9bd1186b2f6b3a061191539b905b82ec395de78cbfae51f20e35 AS final
+
+COPY --from=filtered-certificates /build/ca-certificates-filtered.crt /etc/ssl/certs/ca-certificates.crt
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 # Copy Go binaries from go-builder
 COPY --from=go-builder /build/erpc-server /
 COPY --from=go-builder /build/erpc-server-pprof /
-COPY --from=go-builder /build/ca-certificates-filtered.crt /etc/ssl/certs/ca-certificates.crt
-ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 # Copy symlinked directory with preserved symlinks
 COPY --from=symlink --link /root /root

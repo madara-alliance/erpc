@@ -206,8 +206,10 @@ pprof — build with `-tags pprof` to activate.
 | `tracing` | \*TracingConfig | nil | OTel tracing; defaults when set: protocol=grpc, endpoint=localhost:4317, sampleRate=1.0, serviceName=erpc. |
 | `metrics.enabled` | \*bool | `true` (non-test builds) | If `false` or nil, metrics server is not started. In test builds the default is nil. |
 | `metrics.port` | \*int | `4001` | Prometheus scrape port. |
-| `metrics.hostV4` | \*string | `"0.0.0.0"` | IPv4 bind address for the metrics server. |
+| `metrics.hostV4` | \*string | `"0.0.0.0"` | IPv4 bind address for the metrics server (honoured like `server.httpHostV4`). |
+| `metrics.listenV4` | \*bool | `true` (unless `listenV6` is `true`) | Enables the IPv4 metrics listener; requires `hostV4`. Left unset when `listenV6: true` is configured alone. |
 | `metrics.hostV6` | \*string | `"[::]"` | IPv6 bind address. |
+| `metrics.listenV6` | \*bool | `nil` (off) | Opt-in IPv6 metrics listener; requires `hostV6`. Validation fails if `enabled: true` and neither listener is true. |
 | `metrics.errorLabelMode` | LabelMode | `"compact"` | Controls the `error` label on request-error counters. `"compact"` condenses codes; `"verbose"` emits full class names. |
 | `metrics.histogramBuckets` | string | `""` (built-in defaults) | Comma-separated float64 bucket boundaries. Non-float values are rejected by validation. |
 | `metrics.customizations` | []\*MetricsCustomizationConfig | nil | Ordered `{subject, action, labels, buckets}` entries controlling family exposure, per-family label sets, and per-family histogram buckets. `subject` is a metric name without the `erpc_` prefix, optionally ending in `*`; rules are applied by specificity, not order. |
@@ -226,6 +228,7 @@ pprof — build with `-tags pprof` to activate.
 | `ERPC_NOMETRICS` | `init()` (build tag `!test`) | When `"1"`, swaps the Prometheus default registry with a no-op. Irreversible within the process. |
 | `ERPC_PPROF_PORT` | `init()` (build tag `pprof`) | pprof listener port; default `6060`. Only effective when built with `-tags pprof`. Binds `0.0.0.0` — all interfaces. |
 | `ERPC_IGNORE_LOCAL_ENDPOINT_VALIDATION` | config analyzer | When `"true"`, skips validation of non-HTTP and local (loopback/localhost) upstream endpoints in `erpc validate`. [<SourceLink file="erpc/config_analyzer.go" lines="1024-1031" />] |
+| `ERPC_NOSTAR` | npm launcher (`npx start-erpc`, `@erpc-cloud/cli`) | When `"1"`, the launcher skips its one-time stderr line asking for a GitHub star. The line is also skipped when `CI` is set or stderr is not a TTY, and is shown at most once per machine (marker file `$XDG_CONFIG_HOME/erpc/star-prompt-shown`, default `~/.config/erpc/`). The Go binary ignores this variable. [`typescript/cli/src/star-prompt.ts`](https://github.com/erpc/erpc/blob/main/typescript/cli/src/star-prompt.ts) |
 | `INSTANCE_ID` | shared-state + consensus | First in the instance-identity chain. Used as `UpdatedBy` in shared-state writes and as `{instanceId}` in consensus dispute-log filenames. |
 | `POD_NAME` | shared-state + consensus | Second in the chain (Kubernetes pod name). |
 | `HOSTNAME` | shared-state + consensus | Third in the chain (OS hostname). |

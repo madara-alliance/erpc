@@ -99,7 +99,7 @@ func covErrorsCtorCases() []covErrorsCtorCase {
 		{name: "EndpointContentValidation", err: NewErrEndpointContentValidation(covErrorsSentinel, up), code: ErrCodeEndpointContentValidation, status: http.StatusBadGateway, msg: "failed validation content check", details: map[string]interface{}{"upstreamId": "up-1"}, wrapsSentinel: true},
 		{name: "EndpointNonceException", err: NewErrEndpointNonceException(covErrorsSentinel, NonceExceptionReasonNonceTooLow), code: ErrCodeEndpointNonceException, status: http.StatusOK, msg: "transaction with this nonce already exists", details: map[string]interface{}{"nonceExceptionReason": "nonce_too_low", "retryableTowardNetwork": false}, wrapsSentinel: true},
 		{name: "SubscriptionNotFound", err: NewErrSubscriptionNotFound("0xabc"), code: ErrCodeSubscriptionNotFound, status: http.StatusNotFound, msg: "subscription not found", details: map[string]interface{}{"subscriptionId": "0xabc"}},
-		{name: "NoWsUpstreamAvailable", err: NewErrNoWsUpstreamAvailable("evm:1"), code: ErrCodeNoWsUpstreamAvailable, status: http.StatusBadRequest, msg: "none configured for network evm:1", details: map[string]interface{}{"networkId": "evm:1"}},
+		{name: "NoSubscriptionSource", err: NewErrNoSubscriptionSource("evm:1", "logs"), code: ErrCodeNoSubscriptionSource, status: http.StatusBadRequest, msg: "none configured for network evm:1", details: map[string]interface{}{"networkId": "evm:1", "subType": "logs"}},
 		{name: "SubscriptionLimitExceeded", err: NewErrSubscriptionLimitExceeded(5), code: ErrCodeSubscriptionLimitExceeded, status: http.StatusTooManyRequests, msg: "per connection exceeded", details: map[string]interface{}{"maxPerConnection": 5}},
 		{name: "InstanceSubscriptionLimitExceeded", err: NewErrInstanceSubscriptionLimitExceeded(50), code: ErrCodeSubscriptionLimitExceeded, status: http.StatusTooManyRequests, msg: "per instance exceeded", details: map[string]interface{}{"maxPerInstance": 50}},
 	}
@@ -204,6 +204,23 @@ func TestCovErrors_JsonRpcRequestUnmarshal_Branches(t *testing.T) {
 		assert.Equal(t, "", be.Details["body"])
 		assert.True(t, IsClientError(err))
 	})
+}
+
+func TestCovErrors_JsonRpcRequestInvalidId_Properties(t *testing.T) {
+	err := NewErrJsonRpcRequestInvalidId([]byte("1.5"))
+	be := err.(*ErrJsonRpcRequestInvalidId)
+	assert.Equal(t, ErrCodeJsonRpcRequestInvalidId, be.Code)
+	assert.Equal(t, 400, be.ErrorStatusCode())
+	assert.Equal(t, "1.5", be.Details["id"])
+	assert.True(t, IsClientError(err))
+	assert.False(t, IsRetryableTowardsUpstream(err))
+	assert.False(t, IsRetryableTowardNetwork(err))
+
+	translated := TranslateToJsonRpcException(err)
+	var jre *ErrJsonRpcExceptionInternal
+	require.True(t, errors.As(translated, &jre))
+	assert.Equal(t, JsonRpcErrorClientSideException, jre.NormalizedCode())
+	assert.Equal(t, -32600, int(jre.NormalizedCode()))
 }
 
 func TestCovErrors_JsonRpcRequestPreparation_RetryableDefault(t *testing.T) {

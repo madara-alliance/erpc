@@ -151,7 +151,6 @@ func TestCovDefaults_ServerConfig_OmittedFieldsAndExplicitWins(t *testing.T) {
 	assert.Equal(t, covDefaultsDur(30*time.Second), *ws.PingInterval)
 	assert.Equal(t, 100, ws.MaxSubscriptionsPerConnection)
 	assert.Equal(t, 250, ws.MaxConcurrentRequestsPerConnection)
-	assert.Equal(t, 256, ws.SubscriptionBufferSize)
 
 	t.Setenv("FORCE_TEST_LISTEN_V4", "true")
 	forced := &ServerConfig{
@@ -169,14 +168,33 @@ func TestCovDefaults_MetricsAndTracingDefaults(t *testing.T) {
 	m := &MetricsConfig{}
 	require.NoError(t, m.SetDefaults())
 	assert.Nil(t, m.Enabled, "metrics stay disabled under go test")
+	require.NotNil(t, m.ListenV4)
+	assert.True(t, *m.ListenV4)
+	assert.Nil(t, m.ListenV6)
 	assert.Equal(t, "0.0.0.0", *m.HostV4)
 	assert.Equal(t, "[::]", *m.HostV6)
 	assert.Equal(t, 4001, *m.Port)
 	assert.Equal(t, ErrorLabelModeCompact, m.ErrorLabelMode)
 	assert.Equal(t, covDefaultsDur(24*time.Hour), *m.CounterIdleEvictionAfter)
 
-	explicit := &MetricsConfig{Port: util.IntPtr(9100), ErrorLabelMode: ErrorLabelModeVerbose}
+	ipv6Only := &MetricsConfig{
+		ListenV6: util.BoolPtr(true),
+		HostV6:   util.StringPtr("::1"),
+	}
+	require.NoError(t, ipv6Only.SetDefaults())
+	assert.Nil(t, ipv6Only.ListenV4, "IPv6-only metrics config must not silently default listenV4 to true")
+	assert.True(t, *ipv6Only.ListenV6)
+	assert.Equal(t, "::1", *ipv6Only.HostV6)
+
+	explicit := &MetricsConfig{
+		ListenV4:       util.BoolPtr(false),
+		ListenV6:       util.BoolPtr(true),
+		Port:           util.IntPtr(9100),
+		ErrorLabelMode: ErrorLabelModeVerbose,
+	}
 	require.NoError(t, explicit.SetDefaults())
+	assert.False(t, *explicit.ListenV4)
+	assert.True(t, *explicit.ListenV6)
 	assert.Equal(t, 9100, *explicit.Port)
 	assert.Equal(t, ErrorLabelModeVerbose, explicit.ErrorLabelMode)
 
@@ -229,7 +247,7 @@ func TestCovDefaults_SharedState(t *testing.T) {
 	assert.Equal(t, DriverMemory, s.Connector.Driver)
 	assert.Equal(t, 100_000, s.Connector.Memory.MaxItems)
 	assert.Equal(t, covDefaultsDur(3*time.Second), s.FallbackTimeout)
-	assert.Equal(t, covDefaultsDur(4*time.Second), s.LockTtl)
+	assert.Equal(t, covDefaultsDur(7*time.Second), s.LockTtl)
 	assert.Equal(t, covDefaultsDur(100*time.Millisecond), s.LockMaxWait)
 	assert.Equal(t, covDefaultsDur(50*time.Millisecond), s.UpdateMaxWait)
 
@@ -591,7 +609,7 @@ func TestCovDefaults_MisbehaviorsDestinationAndAutoTune(t *testing.T) {
 	f := &MisbehaviorsDestinationConfig{}
 	require.NoError(t, f.SetDefaults())
 	assert.Equal(t, MisbehaviorsDestinationTypeFile, f.Type)
-	assert.Equal(t, "{timestampMs}-{method}-{networkId}", f.FilePattern)
+	assert.Equal(t, "{timestampMs}-{instanceId}-{method}-{networkId}", f.FilePattern)
 	assert.Nil(t, f.S3, "file destinations get no s3 block")
 
 	s3 := &MisbehaviorsDestinationConfig{Type: MisbehaviorsDestinationTypeS3, FilePattern: "x"}

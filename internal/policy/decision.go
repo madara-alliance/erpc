@@ -67,6 +67,16 @@ type DecisionOutput struct {
 	// for real. Always captured (production-default), not gated by the
 	// step-log toggle.
 	ShadowReasons map[string][]string
+
+	// MethodBlocks[upstreamID][method] is what `blockMethods` recorded:
+	// the upstream stays in Order but is skipped for that method.
+	MethodBlocks map[string]map[string]MethodBlock
+
+	// HeldOrder is the held ranking of the same tick: the eval run again
+	// with lag read as 0 for frozen upstreams (Tracker.IsHeadFrozen). Nil
+	// when the slot ran none: no frozen upstream, a realtime or unfinalized
+	// slot, or a failed run.
+	HeldOrder []string
 }
 
 // ExcludedUpstream explains why an upstream was dropped this tick.
@@ -150,5 +160,9 @@ type UpstreamMetrics struct {
 	FinalizationLag        int64   `json:"finalizationLag"`
 	BlockHeadLagSeconds    float64 `json:"blockHeadLagSeconds"`
 	FinalizationLagSeconds float64 `json:"finalizationLagSeconds"`
-	CordonedReason         string  `json:"cordonedReason,omitempty"`
+	// BlockHeadMissing: the network has a head but this upstream never
+	// reported one, so BlockHeadLag is 0 by absence, not by freshness.
+	// The lag gates treat it as unbounded lag.
+	BlockHeadMissing bool   `json:"blockHeadMissing"`
+	CordonedReason   string `json:"cordonedReason,omitempty"`
 }

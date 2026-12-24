@@ -4,14 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/consensus"
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/telemetry"
+	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -88,6 +93,11 @@ func Init(
 		}
 	}
 
+	// Let admin uncordon clear consensus sit-out state without an upstream →
+	// consensus import. Scoped by project: same-ID upstreams in different
+	// projects keep independent sit-outs.
+	upstream.SetSitoutResetHook(consensus.ResetSitout)
+
 	// Install a global networkId -> alias resolver so network-labeled metrics from
 	// components that only know the raw networkId (e.g. the gRPC cache connector,
 	// which discovers networks by chainId) use the same alias as every other metric.
@@ -112,6 +122,7 @@ func Init(
 	// 3) Initialize eRPC
 	//
 	logger.Info().Msg("initializing eRPC core")
+	cfg.ApplyMemoryPurgeKeyDefaults()
 	var evmJsonRpcCache *evm.EvmJsonRpcCache
 	var svmJsonRpcCache *svm.SvmJsonRpcCache
 	var sharedState data.SharedStateRegistry
@@ -151,7 +162,7 @@ func Init(
 	// cancelled; nil (never waited on) when no HTTP server is configured.
 	var httpDrained <-chan struct{}
 	if cfg.Server != nil {
-		httpServer, err := NewHttpServer(appCtx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, cfg.Indexer, erpcInstance)
+		httpServer, err := NewHttpServer(appCtx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, erpcInstance)
 		if err != nil {
 			return err
 		}
@@ -164,10 +175,6 @@ func Init(
 				}
 			}
 		}()
-		// Proactively establish upstream newHeads subscriptions so the state
-		// poller's latest-block tip is fed by pushed heads instead of RPC
-		// polling — without waiting for a client eth_subscribe.
-		go httpServer.PrewarmUpstreamSubscriptions(appCtx)
 	}
 	if cfg.Server != nil && cfg.Server.GrpcEnabled != nil && *cfg.Server.GrpcEnabled && !grpcSharesHttpV4(cfg.Server) {
 		grpcServer, err := NewGrpcServer(appCtx, &logger, cfg.Server, erpcInstance)
@@ -189,11 +196,51 @@ func Init(
 		if cfg.Metrics.Port == nil {
 			return fmt.Errorf("metrics.port is not configured")
 		}
-		logger.Info().Msgf("starting metrics server on port: %d", *cfg.Metrics.Port)
+		// Bind exactly where metrics.hostV4/hostV6 + listenV4/listenV6 say, the
+		// way the main server honours its server.* keys: a loopback host must
+		// keep /metrics off the LAN. One http.Server serves both listeners.
+		var metricsListeners []net.Listener
+		closeMetricsListeners := func() {
+			for _, ln := range metricsListeners {
+				_ = ln.Close()
+			}
+		}
+		// JoinHostPort brackets an IPv6 literal itself, so accept both the
+		// defaults' "[::]" and a bare "::1" without doubling the brackets.
+		listen := func(network, host string) error {
+			addr := net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(*cfg.Metrics.Port))
+			ln, err := net.Listen(network, addr)
+			if err != nil {
+				closeMetricsListeners()
+				return fmt.Errorf("failed to listen for metrics on %s: %w", addr, err)
+			}
+			logger.Info().Msgf("starting metrics server on %s", addr)
+			metricsListeners = append(metricsListeners, ln)
+			return nil
+		}
+		if cfg.Metrics.ListenV4 != nil && *cfg.Metrics.ListenV4 {
+			if cfg.Metrics.HostV4 == nil {
+				return fmt.Errorf("metrics.listenV4 is true but metrics.hostV4 is not configured")
+			}
+			if err := listen("tcp4", *cfg.Metrics.HostV4); err != nil {
+				return err
+			}
+		}
+		if cfg.Metrics.ListenV6 != nil && *cfg.Metrics.ListenV6 {
+			if cfg.Metrics.HostV6 == nil {
+				closeMetricsListeners()
+				return fmt.Errorf("metrics.listenV6 is true but metrics.hostV6 is not configured")
+			}
+			if err := listen("tcp6", *cfg.Metrics.HostV6); err != nil {
+				return err
+			}
+		}
+		if len(metricsListeners) == 0 {
+			return fmt.Errorf("metrics.enabled is true but neither metrics.listenV4 nor metrics.listenV6 is set")
+		}
 		// No appCtx BaseContext: scrapes keep working after SIGTERM, until the
 		// shutdown below.
 		metricsSrv = &http.Server{
-			Addr: fmt.Sprintf(":%d", *cfg.Metrics.Port),
 			// promhttp.Handler() with the gatherer wrapped, so drop customizations
 			// also govern the stock collectors the manager does not own.
 			Handler: promhttp.InstrumentMetricHandler(
@@ -202,12 +249,14 @@ func Init(
 			),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
-		go func() {
-			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				logger.Error().Msgf("error starting metrics server: %s", err)
-				util.OsExit(util.ExitCodeHttpServerFailed)
-			}
-		}()
+		for _, ln := range metricsListeners {
+			go func(ln net.Listener) {
+				if err := metricsSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+					logger.Error().Msgf("error starting metrics server on %s: %s", ln.Addr(), err)
+					util.OsExit(util.ExitCodeHttpServerFailed)
+				}
+			}(ln)
+		}
 	}
 
 	// Wait until the context is cancelled, then for the http server to finish
@@ -228,6 +277,13 @@ func Init(
 	if cfg.Server != nil && cfg.Server.WaitAfterShutdown != nil {
 		time.Sleep(cfg.Server.WaitAfterShutdown.Duration())
 	}
+	// CloseAll waits for in-flight consensus analyzers, then flushes exporters.
+	// Fire-and-forget rounds outlive HTTP shutdown and still export misbehavior.
+	// Bound the wait: one hung analyzer must not block process exit while the
+	// metrics server stays up (review finding). 5s matches the metrics drain.
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	consensus.CloseAll(closeCtx)
 	if metricsSrv != nil {
 		logger.Info().Msg("shutting down metrics server...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

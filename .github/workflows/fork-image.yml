@@ -6,6 +6,12 @@ on:
   push:
     branches: [main]
     tags: ['v*-madara.*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing Madara release tag to build and publish'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,13 +22,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      - name: Validate release tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-madara\.[0-9]+$ ]]'
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+      - name: Resolve build commit
+        id: build-commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26.10'
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Log in to GHCR
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
@@ -34,14 +50,14 @@ jobs:
           context: .
           platforms: linux/amd64
           load: true
-          tags: ghcr.io/madara-alliance/erpc:${{ github.ref_type == 'tag' && github.ref_name || format('main-{0}', github.sha) }}
+          tags: ghcr.io/madara-alliance/erpc:${{ inputs.release_tag || github.ref_type == 'tag' && github.ref_name || format('main-{0}', github.sha) }}
           build-args: |
-            VERSION=${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
-            COMMIT_SHA=${{ github.sha }}
+            VERSION=${{ inputs.release_tag || github.ref_type == 'tag' && github.ref_name || 'main' }}
+            COMMIT_SHA=${{ steps.build-commit.outputs.sha }}
       - name: Smoke test image
         env:
-          IMAGE: ghcr.io/madara-alliance/erpc:${{ github.ref_type == 'tag' && github.ref_name || format('main-{0}', github.sha) }}
-          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
+          IMAGE: ghcr.io/madara-alliance/erpc:${{ inputs.release_tag || github.ref_type == 'tag' && github.ref_name || format('main-{0}', github.sha) }}
+          VERSION: ${{ inputs.release_tag || github.ref_type == 'tag' && github.ref_name || 'main' }}
         run: |
           image="$IMAGE"
           docker run --rm --entrypoint /erpc-server "$image" --version | grep -F -- "$VERSION"
@@ -53,7 +69,7 @@ jobs:
           go run ./tools/ca-bundle-filter < /tmp/image-ca.crt > /tmp/checked-ca.crt 2> /tmp/ca-filter.log
           grep -Fx 'removed 0 distrusted roots' /tmp/ca-filter.log
       - name: Publish verified image
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         env:
-          IMAGE: ghcr.io/madara-alliance/erpc:${{ github.ref_type == 'tag' && github.ref_name || format('main-{0}', github.sha) }}
+          IMAGE: ghcr.io/madara-alliance/erpc:${{ inputs.release_tag || github.ref_type == 'tag' && github.ref_name || format('main-{0}', github.sha) }}
         run: docker push "$IMAGE"
